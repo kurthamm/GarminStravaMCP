@@ -1,0 +1,10 @@
+name = "coach-hamm-training"
+main = "src/worker.ts"
+compatibility_date = "2024-01-01"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "939aee16081040af86a75e7fb43d4457"
+
+[vars]
+# No public vars needed
