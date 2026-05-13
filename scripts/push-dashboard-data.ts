@@ -332,11 +332,13 @@ async function fetchUserStats(gc: any) {
     const deviceEntries = ts?.latestTrainingStatusData ? Object.values(ts.latestTrainingStatusData) : [];
     const latest = deviceEntries[0] as any;
     if (latest) {
-      const statusMap: Record<number, string> = {
-        0: "Building Baseline", 1: "Not Enough Data", 2: "Detraining", 3: "Recovery",
-        4: "Maintaining", 5: "Productive", 6: "Peaking", 7: "Overreaching", 8: "Unproductive",
+      // fitnessTrend matches what Garmin Connect app displays as "Training Status"
+      const fitnessTrendMap: Record<number, string> = {
+        1: "Declining", 2: "Maintaining", 3: "Productive", 4: "Peaking",
+        5: "Recovery", 6: "Overreaching", 7: "Unproductive",
       };
-      if (latest.trainingStatus != null) trainingStatus = statusMap[latest.trainingStatus] ?? "Building Baseline";
+      if (latest.fitnessTrend != null) trainingStatus = fitnessTrendMap[latest.fitnessTrend] ?? "Building Baseline";
+      else if (latest.trainingStatus != null) trainingStatus = fitnessTrendMap[latest.trainingStatus] ?? "Building Baseline";
       if (latest.weeklyTrainingLoad != null) trainingLoad = latest.weeklyTrainingLoad;
     }
   } catch (e) {
@@ -891,6 +893,7 @@ async function main() {
     trainingStatus: userStats.trainingStatus,
     trainingLoad: userStats.trainingLoad,
     activities,
+    stravaStreams,
     healthRecords,
     stravaRecords,
     weeklyReport,

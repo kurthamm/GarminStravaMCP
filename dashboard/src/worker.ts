@@ -78,32 +78,30 @@ function htmlDashboard(data: TrainingData, pushSecret: string = ""): string {
   const lostSoFar = currentWeight ? startWeight - currentWeight : 0;
   const pctLost = totalToLose > 0 ? Math.min(100, (lostSoFar / totalToLose) * 100) : 0;
 
-  const phaseNames = ["", "Zone 2 Base", "Zone 2 + Strides", "Zone 2 + Intervals"];
-  const phaseDesc = [
-    "",
-    "30min easy runs, HR under 140",
-    "30min runs + 4×20sec strides on 2 days",
-    "30min runs + 3×0.6mi repeats one day/week",
-  ];
-  const phase = data.phase ?? 1;
-  const phaseWeek = data.phaseWeek ?? 1;
-
-  // Align weight and body fat to shared date axis so points plot correctly
-  const allDates = [...new Set([...weights.map(w => w.date), ...bodyFats.map(b => b.date)])].sort();
-  const bfByDate = new Map(bodyFats.map(b => [b.date, b.value]));
-  const wByDate = new Map(weights.map(w => [w.date, w.value]));
-  const weightLabels = JSON.stringify(allDates);
-  const weightValues = JSON.stringify(allDates.map(d => wByDate.get(d) ?? null));
-  const bfValues = JSON.stringify(allDates.map(d => bfByDate.get(d) ?? null));
-  const rhrLabels = JSON.stringify(restingHRs.map((r) => r.date));
-  const rhrValues = JSON.stringify(restingHRs.map((r) => r.value));
-  const vo2Labels = JSON.stringify(vo2maxes.map((v) => v.date));
-  const vo2Values = JSON.stringify(vo2maxes.map((v) => v.value));
 
   // Last run analysis
   const recentRuns = activities.filter((a: any) => a.type?.includes("running") && a.distanceMi > 0.5).slice(-10);
   const lastRun = recentRuns[recentRuns.length - 1] ?? null;
   const prevRun = recentRuns[recentRuns.length - 2] ?? null;
+
+  // Interval trend from Strava stream data
+  const streamsData = (data as any).stravaStreams ?? {};
+  const intervalTrendWorkouts = recentRuns.slice(-7).map((r: any) => {
+    const stream = streamsData[r.date];
+    if (!stream?.intervals?.length) return null;
+    const runInts = stream.intervals.filter((i: any) => i.type === "run");
+    const walkInts = stream.intervals.filter((i: any) => i.type === "walk");
+    const avgRun = runInts.length > 0 ? Math.round(runInts.reduce((s: number, i: any) => s + i.durationSec, 0) / runInts.length) : null;
+    const avgWalk = walkInts.length > 0 ? Math.round(walkInts.reduce((s: number, i: any) => s + i.durationSec, 0) / walkInts.length) : null;
+    return { avgRun, avgWalk, runCount: runInts.length, distanceMi: r.distanceMi };
+  }).filter(Boolean) as { avgRun: number|null, avgWalk: number|null, runCount: number, distanceMi: number }[];
+
+  // HR thresholds (must match push-dashboard-data.ts)
+  const allRunsForHR = recentRuns.filter((r: any) => r.maxHR > 0);
+  const observedPeakHR = allRunsForHR.length > 0 ? Math.max(...allRunsForHR.map((r: any) => r.maxHR)) : 175;
+  const peakHR = observedPeakHR > 150 ? observedPeakHR : 175;
+  const runTriggerBpm = Math.round(peakHR * 0.78);
+  const walkTriggerBpm = Math.round(peakHR * 0.60);
 
   // 5K focus — milestones based on all-time best tracked performance
   const fiveKMilestones = [
@@ -145,14 +143,14 @@ function htmlDashboard(data: TrainingData, pushSecret: string = ""): string {
   function fiveKMilestoneHint(next: typeof fiveKMilestones[0] | undefined): string {
     if (!next) return "You've hit every milestone — time to set a new goal!";
     const t = next.secs;
-    if (t >= 48*60) return "Keep your current walk/run intervals consistent — you're close.";
-    if (t >= 45*60) return "Gradually increase your run segments — try 2 min run / 3 min walk.";
-    if (t >= 42*60) return "Start running more than walking — try 3 min run / 2 min walk.";
-    if (t >= 40*60) return "Work toward running 4 min / walking 1 min per interval.";
-    if (t >= 37*60) return "Try running the last mile of each workout without walking.";
-    if (t >= 35*60) return "Attempt a continuous 5K — you're ready to try it.";
-    if (t >= 32*60+43) return "You're close to your all-time best — push the pace on your run segments.";
-    return "Sub-30 territory — add one interval of faster running each week.";
+    if (t >= 48*60) return "Keep showing up — your intervals are building the base.";
+    if (t >= 45*60) return "Run intervals are getting longer — the fitness is coming.";
+    if (t >= 42*60) return "Your walk recoveries are speeding up — a great sign.";
+    if (t >= 40*60) return "Continuous running is getting closer — trust the HR data.";
+    if (t >= 37*60) return "Your aerobic base is solidifying — stay consistent.";
+    if (t >= 35*60) return "You're approaching the range to attempt a full continuous 5K.";
+    if (t >= 32*60+43) return "You're close to your all-time best — push the pace on effort days.";
+    return "Sub-30 territory — elite amateur range. Keep stacking workouts.";
   }
 
   const fiveKCard = `<div class="card analysis-card" style="border:1px solid var(--accent)">
@@ -189,62 +187,64 @@ function htmlDashboard(data: TrainingData, pushSecret: string = ""): string {
     </div>
   </div>`;
 
-  // Training progression panel
-  const rwi = (data as any).runWalkInterval ?? { step: 1, runSecs: 75, walkSecs: 270, workoutsAtStep: 0 };
-  const ladder: [number,number][] = (data as any).progressionLadder ?? [
-    [60,300],[75,270],[90,270],[120,240],[150,210],[180,180],
-    [210,150],[240,120],[300,90],[360,60],[420,30],[600,0],
-  ];
-  const totalSteps = ladder.length;
-  const currentStepIdx = Math.min(Math.max(rwi.step ?? 1, 0), totalSteps - 1);
-  const workoutsAtStep = rwi.workoutsAtStep ?? 0;
-  const workoutsNeeded = 2;
-  const pctProgress = Math.round(((currentStepIdx) / (totalSteps - 1)) * 100);
+  // Interval fitness trend panel
+  const latest = intervalTrendWorkouts[intervalTrendWorkouts.length - 1] ?? null;
+  const prev = intervalTrendWorkouts[intervalTrendWorkouts.length - 2] ?? null;
+  const runArrow = latest?.avgRun && prev?.avgRun
+    ? latest.avgRun > prev.avgRun
+      ? `<span style="color:var(--green)">↑</span>`
+      : latest.avgRun < prev.avgRun
+        ? `<span style="color:var(--red)">↓</span>`
+        : `<span style="color:var(--muted)">→</span>`
+    : "";
+  const walkArrow = latest?.avgWalk && prev?.avgWalk
+    ? latest.avgWalk < prev.avgWalk
+      ? `<span style="color:var(--green)">↓</span>`
+      : latest.avgWalk > prev.avgWalk
+        ? `<span style="color:var(--red)">↑</span>`
+        : `<span style="color:var(--muted)">→</span>`
+    : "";
 
-  function fmtSecs(s: number): string {
-    return s >= 60 ? `${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}` : `0:${String(s).padStart(2,"0")}`;
-  }
-
-  const [curRun, curWalk] = ladder[currentStepIdx];
-  const ladderHtml = ladder.map(([r, w], i) => {
-    const isDone = i < currentStepIdx;
-    const isCur = i === currentStepIdx;
-    const label = w === 0 ? `${fmtSecs(r)} continuous` : `${fmtSecs(r)}/${fmtSecs(w)}`;
-    const bg = isDone ? "var(--green)" : isCur ? "var(--accent)" : "var(--border)";
-    const col = (isDone || isCur) ? "#fff" : "var(--muted)";
-    const fw = isCur ? "700" : "500";
-    return `<div style="background:${bg};color:${col};border-radius:6px;padding:0.25em 0.5em;font-size:0.7rem;font-weight:${fw};white-space:nowrap">${label}</div>`;
+  const intervalTrendRows = [...intervalTrendWorkouts].reverse().map((w, i) => {
+    const isLatest = i === 0;
+    const runColor = w.avgRun && prev?.avgRun
+      ? (isLatest && w.avgRun > prev.avgRun ? "var(--green)" : isLatest && w.avgRun < prev.avgRun ? "var(--red)" : "var(--text)")
+      : "var(--text)";
+    const walkColor = w.avgWalk && prev?.avgWalk
+      ? (isLatest && w.avgWalk < prev.avgWalk ? "var(--green)" : isLatest && w.avgWalk > prev.avgWalk ? "var(--red)" : "var(--text)")
+      : "var(--text)";
+    const label = isLatest ? `<strong>Most recent</strong>` : `Workout ${intervalTrendWorkouts.length - i}`;
+    return `<tr>
+      <td>${label}</td>
+      <td style="color:${runColor};font-weight:${isLatest ? "700" : "400"}">${w.avgRun ?? "—"}s</td>
+      <td style="color:${walkColor};font-weight:${isLatest ? "700" : "400"}">${w.avgWalk ?? "—"}s</td>
+      <td>${w.runCount}</td>
+      <td>${w.distanceMi} mi</td>
+    </tr>`;
   }).join("");
 
-  const advanceStatus = currentStepIdx >= totalSteps - 1
-    ? `<span style="color:var(--green);font-weight:700">Continuous running achieved!</span>`
-    : workoutsAtStep >= workoutsNeeded
-      ? `<span style="color:var(--yellow)">Zone 2 check pending — ready to advance if HR compliant</span>`
-      : `<span style="color:var(--muted)">${workoutsAtStep}/${workoutsNeeded} workouts logged at this step (${workoutsNeeded - workoutsAtStep} more to unlock next step)</span>`;
-
-  const progressionCard = `<div class="card analysis-card" style="border:1px solid var(--accent)">
-    <h2 style="color:var(--accent)">Training Progression</h2>
-    <div style="display:flex;gap:2rem;flex-wrap:wrap;align-items:flex-start;margin-bottom:1rem">
-      <div>
-        <div style="font-size:0.72rem;color:var(--muted);margin-bottom:0.2rem">Current step</div>
-        <div style="font-size:2rem;font-weight:800;line-height:1;color:var(--text)">${fmtSecs(curRun)} run${curWalk > 0 ? ` / ${fmtSecs(curWalk)} walk` : " (continuous)"}</div>
-        <div style="font-size:0.72rem;color:var(--muted);margin-top:0.2rem">Step ${currentStepIdx + 1} of ${totalSteps}</div>
-      </div>
-      <div>
-        <div style="font-size:0.72rem;color:var(--muted);margin-bottom:0.2rem">Progress to 5K race-ready</div>
-        <div style="background:var(--border);border-radius:4px;height:10px;width:180px;overflow:hidden;margin:4px 0">
-          <div style="background:var(--accent);width:${pctProgress}%;height:100%;border-radius:4px"></div>
-        </div>
-        <div style="font-size:0.72rem;color:var(--muted)">${pctProgress}% of progression complete</div>
-      </div>
-      <div>
-        <div style="font-size:0.72rem;color:var(--muted);margin-bottom:0.2rem">Advance when</div>
-        <div style="font-size:0.82rem;color:var(--text);max-width:280px">HR drops ≥15 bpm during walk breaks, averaged across ${workoutsNeeded} workouts</div>
-      </div>
+  const intervalTrendCard = `<div class="card analysis-card" style="border:1px solid var(--accent)">
+    <h2 style="color:var(--accent)">Interval Fitness Trend</h2>
+    <div style="font-size:0.78rem;color:var(--muted);margin-bottom:1rem">
+      Watch triggers: run until HR &gt; ${runTriggerBpm} bpm · walk until HR &lt; ${walkTriggerBpm} bpm · 10 reps.
+      As fitness improves: <strong style="color:var(--green)">run intervals get longer</strong> · <strong style="color:var(--green)">walk intervals get shorter</strong>.
     </div>
-    <div style="font-size:0.78rem;margin-bottom:0.75rem">${advanceStatus}</div>
-    ${rwi.lastReason ? `<div style="font-size:0.72rem;color:var(--muted);margin-bottom:0.75rem">${rwi.lastReason}</div>` : ""}
-    <div style="display:flex;gap:0.35rem;align-items:center;flex-wrap:wrap">${ladderHtml}</div>
+    ${latest ? `<div style="display:flex;gap:2.5rem;flex-wrap:wrap;align-items:flex-start;margin-bottom:1rem">
+      <div>
+        <div style="font-size:0.72rem;color:var(--muted);margin-bottom:0.2rem">Avg run interval</div>
+        <div style="font-size:2.4rem;font-weight:800;line-height:1">${latest.avgRun ?? "—"}s ${runArrow}</div>
+        <div style="font-size:0.7rem;color:var(--muted);margin-top:0.2rem">longer = more fit</div>
+      </div>
+      <div>
+        <div style="font-size:0.72rem;color:var(--muted);margin-bottom:0.2rem">Avg walk interval</div>
+        <div style="font-size:2.4rem;font-weight:800;line-height:1">${latest.avgWalk ?? "—"}s ${walkArrow}</div>
+        <div style="font-size:0.7rem;color:var(--muted);margin-top:0.2rem">shorter = more fit</div>
+      </div>
+    </div>` : `<div style="color:var(--muted);font-size:0.85rem;margin-bottom:1rem">No Strava stream data yet — run with your phone or Garmin synced to Strava.</div>`}
+    ${intervalTrendWorkouts.length > 1 ? `<table>
+      <thead><tr><th>Workout</th><th>Avg Run</th><th>Avg Walk</th><th>Reps</th><th>Distance</th></tr></thead>
+      <tbody>${intervalTrendRows}</tbody>
+    </table>` : ""}
   </div>`;
 
   function teLabel(te: number | null): string {
@@ -271,15 +271,6 @@ function htmlDashboard(data: TrainingData, pushSecret: string = ""): string {
     </tr>`;
   }
 
-  function recoveryInsight(run: any): string {
-    const active = run?.splits?.find((s: any) => s.type === "INTERVAL_ACTIVE");
-    const recovery = run?.splits?.find((s: any) => ["INTERVAL_REST","INTERVAL_RECOVERY","INTERVAL_COOLDOWN"].includes(s.type));
-    if (!active || !recovery) return "";
-    const gap = recovery.avgHR - active.avgHR;
-    if (gap >= 5) return `<div style="background:rgba(239,68,68,0.12);color:var(--red);border-radius:8px;padding:0.5rem 0.75rem;font-size:0.82rem;margin-top:0.5rem">⚠️ Walk HR (${recovery.avgHR}) barely dropped from run HR (${active.avgHR}) — you're not recovering between intervals. Consider longer walk breaks or slower run pace.</div>`;
-    if (gap >= 0) return `<div style="background:rgba(245,158,11,0.12);color:var(--yellow);border-radius:8px;padding:0.5rem 0.75rem;font-size:0.82rem;margin-top:0.5rem">Walk HR (${recovery.avgHR}) close to run HR (${active.avgHR}) — partial recovery only.</div>`;
-    return `<div style="background:rgba(16,185,129,0.12);color:var(--green);border-radius:8px;padding:0.5rem 0.75rem;font-size:0.82rem;margin-top:0.5rem">Good recovery — walk HR (${recovery.avgHR}) dropped ${Math.abs(gap)} bpm below run HR (${active.avgHR}).</div>`;
-  }
 
   const lastRunCard = lastRun ? `<div class="card analysis-card">
     <h2>Last Run — ${lastRun.date}</h2>
@@ -300,35 +291,35 @@ function htmlDashboard(data: TrainingData, pushSecret: string = ""): string {
       <thead><tr><th>Segment</th><th>Dist</th><th>Pace</th><th>Avg/Max HR</th><th>Steps/min</th><th>Step Length</th><th>Climb</th><th>Cal</th></tr></thead>
       <tbody>${lastRun.splits.map(splitRow).join("")}</tbody>
     </table>` : ""}
-    ${recoveryInsight(lastRun)}
   </div>` : "";
 
-  const runTrendRows = recentRuns.slice(-6).reverse().map((r: any) => {
-    const active = r.splits?.find((s: any) => s.type === "INTERVAL_ACTIVE");
-    const recovery = r.splits?.find((s: any) => ["INTERVAL_REST","INTERVAL_RECOVERY","INTERVAL_COOLDOWN"].includes(s.type));
-    const gap = (active && recovery) ? recovery.avgHR - active.avgHR : null;
-    const gapColor = gap === null ? "var(--muted)" : gap >= 5 ? "var(--red)" : gap >= 0 ? "var(--yellow)" : "var(--green)";
+  const runTrendRows2 = recentRuns.slice(-6).reverse().map((r: any, i: number) => {
+    const stream = streamsData[r.date];
+    const runInts = stream?.intervals?.filter((s: any) => s.type === "run") ?? [];
+    const walkInts = stream?.intervals?.filter((s: any) => s.type === "walk") ?? [];
+    const avgRunSec = runInts.length > 0 ? Math.round(runInts.reduce((s: number, x: any) => s + x.durationSec, 0) / runInts.length) : null;
+    const avgWalkSec = walkInts.length > 0 ? Math.round(walkInts.reduce((s: number, x: any) => s + x.durationSec, 0) / walkInts.length) : null;
     const te = r.trainingEffect;
     const teColor = te === null ? "var(--muted)" : te >= 5 ? "var(--red)" : te >= 3 ? "var(--green)" : "var(--muted)";
+    const label = i === 0 ? "Most recent" : `Workout ${6 - i}`;
     return `<tr>
-      <td>${r.date}</td>
+      <td>${label}</td>
       <td>${r.distanceMi} mi</td>
-      <td>${active?.pace ?? "—"}/mi</td>
-      <td>${active?.avgHR ?? r.avgHR}</td>
-      <td>${recovery?.avgHR ?? "—"}</td>
-      <td style="color:${gapColor};font-weight:600">${gap !== null ? (gap > 0 ? "+" : "") + gap : "—"}</td>
+      <td>${Math.round(r.duration / 60)} min</td>
+      <td>${avgRunSec !== null ? avgRunSec + "s" : "—"}</td>
+      <td>${avgWalkSec !== null ? avgWalkSec + "s" : "—"}</td>
+      <td>${r.avgHR} / ${r.maxHR}</td>
       <td style="color:${teColor};font-weight:600">${te?.toFixed(1) ?? "—"}</td>
     </tr>`;
   }).join("");
 
   const runTrendCard = recentRuns.length > 1 ? `<div class="card analysis-card">
-    <h2>Run Trends</h2>
+    <h2>Run History</h2>
     <table>
-      <thead><tr><th>Date</th><th>Dist</th><th>Run Pace</th><th>Run HR</th><th>Walk HR</th><th>Walk Recovery</th><th>Cardio Score</th></tr></thead>
-      <tbody>${runTrendRows}</tbody>
+      <thead><tr><th>Workout</th><th>Dist</th><th>Time</th><th>Avg Run</th><th>Avg Walk</th><th>Avg/Max HR</th><th>Cardio Score</th></tr></thead>
+      <tbody>${runTrendRows2}</tbody>
     </table>
     <div class="stat-sub" style="margin-top:0.5rem">
-      <strong>Walk Recovery</strong> = how much your heart rate dropped during walk breaks. Negative number = heart rate came down (good). Positive = heart rate stayed up (need more rest or slower running pace).<br>
       <strong>Cardio Score</strong> = how hard your heart and lungs worked (1–5). Around 3–4 is the sweet spot for building fitness.
     </div>
   </div>` : "";
@@ -516,7 +507,7 @@ function htmlDashboard(data: TrainingData, pushSecret: string = ""): string {
 <div class="grid">
 
   ${weeklyCard}
-  ${progressionCard}
+  ${intervalTrendCard}
   ${fiveKCard}
 
   <!-- Weight Progress -->
@@ -692,7 +683,7 @@ KURT'S PROFILE:
 - Current weight: ${currentWeight ? currentWeight + " lbs" : "unknown"} (goal: ${data.goalWeight ?? 192} lbs)
 - Resting HR: ${currentRHR ?? "unknown"} bpm
 - VO2max: ${currentVO2 ?? "unknown"}
-- Observed max HR: ${maxHR} bpm → Zone 2 = ${Math.round(maxHR * 0.60)}–${Math.round(maxHR * 0.70)} bpm
+- Observed max HR: ${maxHR} bpm → watch triggers: run until HR > ${Math.round(maxHR * 0.78)}, walk until HR < ${Math.round(maxHR * 0.60)}
 
 RECENT RUNS (since program start):
 ${recentRuns || "No runs yet"}
