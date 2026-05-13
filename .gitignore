@@ -5,3 +5,6 @@ data/*.db
 .strava-tokens.json
 .garmin-tokens/
 *.log
+.strava-records-cache.json
+.strava-records.json
+.strava-streams-cache.json

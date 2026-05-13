@@ -2,16 +2,83 @@ import GarminConnectModule from "@gooin/garmin-connect";
 import { config } from "../config.js";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 
 const GarminConnect = (GarminConnectModule as any).GarminConnect ?? GarminConnectModule;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TOKEN_DIR = path.resolve(__dirname, "..", "..", ".garmin-tokens");
+const DI_TOKEN_BASE = path.join(os.homedir(), ".garminconnect");
+const DI_TOKEN_REFRESH_URL = "https://diauth.garmin.com/di-oauth2-service/oauth/token";
+
+interface DiTokens {
+  di_token: string;
+  di_refresh_token: string;
+  di_client_id: string;
+}
+
+let diTokens: DiTokens | null = null;
+let diTokenFile: string | null = null;
+
+function findDiTokenFile(): string | null {
+  if (!fs.existsSync(DI_TOKEN_BASE)) return null;
+  for (const entry of fs.readdirSync(DI_TOKEN_BASE)) {
+    const p = path.join(DI_TOKEN_BASE, entry, "garmin_tokens.json");
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function loadDiTokens(tokenFile: string): DiTokens {
+  return JSON.parse(fs.readFileSync(tokenFile, "utf-8")) as DiTokens;
+}
+
+function saveDiTokens(tokenFile: string, tokens: DiTokens): void {
+  try {
+    fs.writeFileSync(tokenFile, JSON.stringify(tokens, null, 2), { mode: 0o600 });
+  } catch { /* non-critical */ }
+}
+
+async function refreshDiToken(tokens: DiTokens): Promise<DiTokens> {
+  const basicAuth = Buffer.from(`${tokens.di_client_id}:`).toString("base64");
+  const body = new URLSearchParams({
+    grant_type: "refresh_token",
+    client_id: tokens.di_client_id,
+    refresh_token: tokens.di_refresh_token,
+  });
+  const resp = await fetch(DI_TOKEN_REFRESH_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Basic ${basicAuth}`,
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+    },
+    body: body.toString(),
+  });
+  if (!resp.ok) throw new Error(`DI token refresh failed: ${resp.status}`);
+  const data = await resp.json() as any;
+  return {
+    di_token: data.access_token,
+    di_refresh_token: data.refresh_token ?? tokens.di_refresh_token,
+    di_client_id: tokens.di_client_id,
+  };
+}
+
+function injectDiToken(gc: any, token: string): void {
+  const parts = token.split(".");
+  let expiresAt = Math.floor(Date.now() / 1000) + 3600;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], "base64").toString());
+    if (payload.exp) expiresAt = payload.exp;
+  } catch { /* use default */ }
+  gc.client.oauth2Token = { access_token: token, expires_at: expiresAt, token_type: "Bearer" };
+  gc.client.oauth1Token = gc.client.oauth1Token ?? {};
+}
 
 let client: any = null;
 let lastLoginAttempt = 0;
-const LOGIN_COOLDOWN_MS = 60_000; // Wait at least 60s between login attempts
+const LOGIN_COOLDOWN_MS = 60_000;
 let lastHealthCheckAt = 0;
 let requestQueue: Promise<void> = Promise.resolve();
 let lastRequestAt = 0;
@@ -106,47 +173,51 @@ async function performLogin(gc: any): Promise<void> {
 
 export async function getGarminClient(): Promise<any> {
   if (client) {
-    // Periodically verify token health to avoid using stale sessions indefinitely.
-    if (Date.now() - lastHealthCheckAt > HEALTH_CHECK_INTERVAL_MS) {
-      try {
-        await client.getUserProfile();
-        lastHealthCheckAt = Date.now();
-      } catch (err: any) {
-        if (isAuthError(err)) {
-          client = null;
-        } else {
-          throw err;
-        }
-      }
-    } else {
+    if (Date.now() - lastHealthCheckAt <= HEALTH_CHECK_INTERVAL_MS) return client;
+    try {
+      await client.getUserProfile();
+      lastHealthCheckAt = Date.now();
       return client;
+    } catch (err: any) {
+      if (isAuthError(err)) {
+        client = null;
+      } else {
+        throw err;
+      }
     }
-    if (client) return client;
   }
 
+  // Try DI token path first (garmin-health-data auth)
+  if (!diTokenFile) diTokenFile = findDiTokenFile();
+  if (diTokenFile) {
+    try {
+      diTokens = loadDiTokens(diTokenFile);
+      const gc = new GarminConnect({ username: config.garmin.username ?? "garmin", password: "di-auth" });
+      injectDiToken(gc, diTokens.di_token);
+      client = gc;
+      lastHealthCheckAt = Date.now();
+      return client;
+    } catch (err: any) {
+      console.error("Failed to load DI tokens:", err.message);
+      diTokens = null;
+    }
+  }
+
+  // Fallback: legacy OAuth login (may hit 429 rate limits)
   if (!config.garmin.username || !config.garmin.password) {
     throw new Error(
-      "Garmin credentials not configured. Set GARMIN_USERNAME and GARMIN_PASSWORD in .env"
+      "No DI tokens found and no credentials configured. Run: GARMIN_EMAIL=... GARMIN_PASSWORD=... garmin auth"
     );
   }
-
-  const gc = new GarminConnect({
-    username: config.garmin.username,
-    password: config.garmin.password,
-  });
-
-  // Try cached tokens first to avoid unnecessary logins
+  const gc = new GarminConnect({ username: config.garmin.username, password: config.garmin.password });
   const tokensLoaded = await tryLoadTokens(gc);
-
   if (!tokensLoaded) {
-    // No cached tokens — must do a fresh login
     try {
       await performLogin(gc);
     } catch (err: any) {
       throw new Error(`Garmin login failed: ${err.message}`);
     }
   }
-
   client = gc;
   lastHealthCheckAt = Date.now();
   return client;
@@ -162,14 +233,19 @@ async function withRetry<T>(fn: (gc: any) => Promise<T>): Promise<T> {
         return await fn(gc);
       } catch (err: any) {
         if (isAuthError(err)) {
-          // Session likely expired — clear and re-auth once.
-          console.error("Garmin session expired, re-authenticating...");
+          console.error("Garmin session expired, refreshing DI token...");
           client = null;
           try {
-            gc = await getGarminClient();
-            await performLogin(gc);
-            client = gc;
-            lastHealthCheckAt = Date.now();
+            if (diTokens && diTokenFile) {
+              diTokens = await refreshDiToken(diTokens);
+              saveDiTokens(diTokenFile, diTokens);
+              gc = await getGarminClient();
+            } else {
+              gc = await getGarminClient();
+              await performLogin(gc);
+              client = gc;
+              lastHealthCheckAt = Date.now();
+            }
             continue;
           } catch (retryErr: any) {
             client = null;

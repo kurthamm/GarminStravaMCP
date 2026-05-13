@@ -7,13 +7,15 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
-    "strava-auth": "tsx src/strava/auth-flow.ts"
+    "strava-auth": "tsx src/strava/auth-flow.ts",
+    "push-dashboard": "tsx scripts/push-dashboard-data.ts"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "description": "MCP server for Strava and Garmin Connect integration",
   "dependencies": {
+    "@anthropic-ai/sdk": "^0.95.1",
     "@gooin/garmin-connect": "^1.7.6",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "better-sqlite3": "^12.9.0",
